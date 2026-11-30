@@ -36,9 +36,20 @@ def test_bias_gelu_is_one_kernel(batch, seq, width):
     assert len(big[0]) > 1
 
 
+def _require_cuda():
+    driver = pytest.importorskip("cuda.bindings.driver")
+    try:
+        result = driver.cuInit(0)
+    except Exception as error:
+        pytest.skip(f"CUDA driver is not available: {error}")
+    err = result[0] if isinstance(result, tuple) else result
+    if err != driver.CUresult.CUDA_SUCCESS:
+        pytest.skip(f"CUDA driver is not available: {err}")
+
+
 @pytest.mark.parametrize("batch,seq,width", CASES)
 def test_bias_gelu_matches_pytorch(batch, seq, width):
-    pytest.importorskip("cuda.bindings")
+    _require_cuda()
     torch.manual_seed(0)
     examples = _examples(batch, seq, width)
     graph = lower(bias_gelu_residual, examples)
