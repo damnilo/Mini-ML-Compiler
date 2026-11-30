@@ -1,7 +1,6 @@
 import ctypes
 import hashlib
 
-import numpy as np
 import torch
 
 from mlc.codegen.cuda_codegen import emit_kernel
@@ -32,15 +31,15 @@ def run_group(graph, group, tensors):
                 if slot_name not in tensors:
                     raise ValueError(f"missing tensor {slot_name}")
                 host = _host(tensors[slot_name], dtype)
-                pointer = _check(driver.cuMemAlloc(host.nbytes))
+                pointer = _check(driver.cuMemAlloc(_nbytes(host)))
                 allocated.append(pointer)
-                _check(driver.cuMemcpyHtoD(pointer, host.ctypes.data, host.nbytes))
+                _check(driver.cuMemcpyHtoD(pointer, host.data_ptr(), _nbytes(host)))
                 arguments.append(pointer)
                 types.append(None)
             elif kind == "out":
                 shape = group[0].output.type.shape
-                host = np.empty(int(np.prod(shape)), dtype=_numpy_dtype(dtype))
-                pointer = _check(driver.cuMemAlloc(host.nbytes))
+                host = torch.empty(shape, dtype=_torch_dtype(dtype))
+                pointer = _check(driver.cuMemAlloc(_nbytes(host)))
                 allocated.append(pointer)
                 arguments.append(pointer)
                 types.append(None)
@@ -66,9 +65,8 @@ def run_group(graph, group, tensors):
 
         result = []
         for slot_name, host, pointer, dtype, shape in outputs:
-            _check(driver.cuMemcpyDtoH(host.ctypes.data, pointer, host.nbytes))
-            tensor = torch.from_numpy(host.reshape(shape).copy())
-            result.append(tensor)
+            _check(driver.cuMemcpyDtoH(host.data_ptr(), pointer, _nbytes(host)))
+            result.append(host)
     finally:
         for pointer in allocated:
             driver.cuMemFree(pointer)
@@ -156,16 +154,21 @@ def _host(tensor, dtype):
         tensor = tensor.detach().to(dtype=torch.bool)
     else:
         raise ValueError(f"cannot copy {dtype}")
-    return np.ascontiguousarray(tensor.cpu().numpy())
+    return tensor.detach().to(dtype=tensor.dtype).contiguous().cpu()
 
 
-def _numpy_dtype(dtype):
+def _torch_dtype(dtype):
 
     if dtype == "float32":
-        return np.float32
+        return torch.float32
     if dtype == "bool":
-        return np.bool_
+        return torch.bool
     raise ValueError(f"cannot copy {dtype}")
+
+
+def _nbytes(tensor):
+
+    return tensor.numel() * tensor.element_size()
 
 
 def _check(result):
