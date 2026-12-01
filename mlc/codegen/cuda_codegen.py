@@ -1,5 +1,8 @@
+import math
+
 from mlc.ir.graph import contiguous_strides
 from mlc.passes.elementwise_fusion import elementwise_ops
+from mlc.passes.reduction_fusion import _is_last_axis_reduction, _row_shape_kind
 
 
 def emit_kernel(graph, group):
@@ -18,46 +21,7 @@ def emit_kernel(graph, group):
     if any(node.output.type.shape != shape for node in group):
         raise ValueError("group mixes shapes")
 
-    inside = {node.output.name for node in group}
-    producer_of = {node.output.name: node for node in graph.nodes}
-    
-    users = {}
-    for node in graph.nodes:
-        for value in node.inputs:
-            users.setdefault(value.name, []).append(node)
-
-    external = []
-    seen = set()
-    
-    for node in group:
-        for value in node.inputs:
-            if value.name in inside or value.name in seen:
-                continue
-    
-            seen.add(value.name)
-            external.append(value)
-
-    output_names = {value.name for value in graph.outputs}
-    outputs = []
-    
-    for node in group:
-        name = node.output.name
-        used_outside = any(user.output.name not in inside for user in users.get(name, []))
-    
-        if used_outside or name in output_names:
-            outputs.append(node.output)
-    
-    if not outputs:
-        raise ValueError("group has no output")
-
-    arrays = []
-    for value in external:
-        producer = producer_of.get(value.name)
-    
-        if producer is not None and producer.op == "const":
-            continue
-        arrays.append(value)
-
+    producer_of, arrays, outputs = _group_io(graph, group)
     params = [f"const {ctype(value.type.dtype)}* {value.name}_in" for value in arrays]
     params += [f"{ctype(value.type.dtype)}* {value.name}_out" for value in outputs]
     params.append("int n")
@@ -82,6 +46,234 @@ def emit_kernel(graph, group):
     
     return "\n".join(lines)
 
+
+def emit_row_kernel(graph, group):
+
+    if not group:
+        raise ValueError("empty group")
+
+    reductions = [node for node in group if node.op in ("mean", "sum", "max")]
+
+    if not reductions:
+        raise ValueError("row kernel needs a reduction")
+    
+    for node in reductions:
+        if not _is_last_axis_reduction([node]):
+            raise ValueError("row kernel only reduces the last axis")
+
+    row_shape = reductions[0].inputs[0].type.shape
+    if any(node.inputs[0].type.shape != row_shape for node in reductions):
+        raise ValueError("reductions disagree on the row shape")
+    
+    width = row_shape[-1]
+
+    for node in group:
+
+        if node.op not in elementwise_ops and node.op not in ("mean", "sum", "max"):
+            raise ValueError(f"cannot emit {node.op} in a row kernel")
+
+        if _row_shape_kind(node.output.type.shape, row_shape) is None:
+            raise ValueError("node shape is not part of the row")
+
+    producer_of, arrays, outputs = _group_io(graph, group)
+    rows = 1
+
+    for dim in row_shape[:-1]:
+        rows *= dim
+
+    params = [f"const {ctype(value.type.dtype)}* {value.name}_in" for value in arrays]
+    params += [f"{ctype(value.type.dtype)}* {value.name}_out" for value in outputs]
+    full_arrays = [value for value in arrays if _row_coordinate(row_shape, value.type.shape) != "row"]
+    
+    lines = [
+        _warp_helpers(any(node.op in ("mean", "sum") for node in reductions), any(node.op == "max" for node in reductions)),
+        f"// launch with grid {rows} and block 32",
+        f'extern "C" __global__ void kernel_{outputs[0].name}({", ".join(params)}) {{',
+        "    int row = blockIdx.x;",
+    ]
+
+    for value in arrays:
+        if value in full_arrays:
+            continue
+    
+        lines.append(f"    {ctype(value.type.dtype)} {value.name} = {value.name}_in[row];")
+
+    full_so_far = []
+    for chunk, reduction in _reduction_parts(group):
+        for node in _nodes_of_kind(chunk, row_shape, "reduced"):
+            lines.append(f"    {_assign(node, producer_of)}")
+    
+        full_so_far.extend(_nodes_of_kind(chunk, row_shape, "full"))
+        lines.extend(_accumulate(reduction, full_so_far, producer_of, full_arrays, row_shape, width))
+
+    tail = _tail(group)
+    for node in _nodes_of_kind(tail, row_shape, "reduced"):
+        lines.append(f"    {_assign(node, producer_of)}")
+    
+    full_so_far.extend(_nodes_of_kind(tail, row_shape, "full"))
+
+    full_outputs = [value for value in outputs if _row_shape_kind(value.type.shape, row_shape) == "full"]
+    if full_outputs:
+        statements = [_assign(node, producer_of) for node in full_so_far]
+        statements += [f"{value.name}_out[i] = {value.name};" for value in full_outputs]
+        lines.extend(_column_loop(statements, full_arrays, row_shape, width))
+
+    for value in outputs:
+        if value in full_outputs:
+            continue
+    
+        lines.append(f"    if (threadIdx.x == 0) {value.name}_out[row] = {value.name};")
+
+    lines.append("}")
+
+    return "\n".join(lines)
+
+
+def _reduction_parts(group):
+
+    chunk = []
+    parts = []
+    for node in group:
+        if node.op in ("mean", "sum", "max"):
+            parts.append((chunk, node))
+            chunk = []
+        else:
+            chunk.append(node)
+    return parts
+
+
+def _tail(group):
+
+    nodes = []
+    for node in reversed(group):
+        if node.op in ("mean", "sum", "max"):
+            break
+        nodes.append(node)
+    nodes.reverse()
+    return nodes
+
+
+def _nodes_of_kind(nodes, row_shape, kind):
+
+    return [node for node in nodes if _row_shape_kind(node.output.type.shape, row_shape) == kind]
+
+
+def _assign(node, producer_of):
+
+    return f"{ctype(node.output.type.dtype)} {node.output.name} = {render(node, producer_of)};"
+
+
+def _accumulate(reduction, full_nodes, producer_of, full_arrays, row_shape, width):
+
+    name = reduction.output.name
+    dtype = ctype(reduction.output.type.dtype)
+    src = operand(reduction.inputs[0], producer_of)
+    if reduction.op == "max":
+        neutral = literal(float("-inf"), reduction.output.type.dtype)
+        update = f"partial_{name} = fmaxf(partial_{name}, {src});"
+        reduced = f"warp_max(partial_{name})"
+    else:
+        neutral = literal(0, reduction.output.type.dtype)
+        update = f"partial_{name} += {src};"
+        reduced = f"warp_sum(partial_{name})"
+    if reduction.op == "mean":
+        reduced = f"{reduced} / {width}.0f"
+    statements = [_assign(node, producer_of) for node in full_nodes]
+    statements.append(update)
+    lines = [f"    {dtype} partial_{name} = {neutral};"]
+    lines.extend(_column_loop(statements, full_arrays, row_shape, width))
+    lines.append(f"    {dtype} {name} = {reduced};")
+    return lines
+
+
+def _column_loop(statements, full_arrays, row_shape, width):
+
+    lines = [
+        f"    for (int col = threadIdx.x; col < {width}; col += 32) {{",
+        f"        int i = row * {width} + col;",
+    ]
+    for value in full_arrays:
+        index = _row_coordinate(row_shape, value.type.shape)
+        lines.append(f"        {ctype(value.type.dtype)} {value.name} = {value.name}_in[{index}];")
+    for statement in statements:
+        lines.append(f"        {statement}")
+    lines.append("    }")
+    return lines
+
+
+def _warp_helpers(need_sum, need_max):
+
+    parts = []
+    if need_sum:
+        parts.append("\n".join([
+            "__device__ float warp_sum(float value) {",
+            "    #pragma unroll",
+            "    for (int offset = 16; offset > 0; offset >>= 1)",
+            "        value += __shfl_xor_sync(0xffffffff, value, offset);",
+            "    return value;",
+            "}",
+        ]))
+
+    if need_max:
+        parts.append("\n".join([
+            "__device__ float warp_max(float value) {",
+            "    #pragma unroll",
+            "    for (int offset = 16; offset > 0; offset >>= 1)",
+            "        value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset));",
+            "    return value;",
+            "}",
+        ]))
+
+    return "\n".join(parts)
+
+
+def _row_coordinate(row_shape, in_shape):
+
+    if _row_shape_kind(in_shape, row_shape) == "reduced":
+        return "row"
+
+    return cuda_index(row_shape, in_shape)
+
+
+def _group_io(graph, group):
+
+    inside = {node.output.name for node in group}
+    producer_of = {node.output.name: node for node in graph.nodes}
+    users = {}
+
+    for node in graph.nodes:
+        for value in node.inputs:
+            users.setdefault(value.name, []).append(node)
+
+    external = []
+    seen = set()
+
+    for node in group:
+        for value in node.inputs:
+            if value.name in inside or value.name in seen:
+                continue
+            seen.add(value.name)
+            external.append(value)
+
+    output_names = {value.name for value in graph.outputs}
+    outputs = []
+
+    for node in group:
+        name = node.output.name
+        used_outside = any(user.output.name not in inside for user in users.get(name, []))
+        if used_outside or name in output_names:
+            outputs.append(node.output)
+    if not outputs:
+        raise ValueError("group has no output")
+
+    arrays = []
+    for value in external:
+        producer = producer_of.get(value.name)
+        if producer is not None and producer.op == "const":
+            continue
+        arrays.append(value)
+
+    return producer_of, arrays, outputs
 
 def render(node, producer_of):
 
@@ -131,11 +323,12 @@ def literal(number, dtype):
     if dtype == "bool":
         return "true" if number else "false"
     
-    text = format(float(number), ".16g")
-    
+    number = float(number)
+    if math.isinf(number):
+        return "-INFINITY" if number < 0 else "INFINITY"
+    text = format(number, ".16g")
     if "e" not in text and "." not in text:
         text += ".0"
-    
     return text + "f"
 
 def ctype(dtype):
